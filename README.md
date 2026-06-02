@@ -31,12 +31,25 @@ ELF is a class of continuous diffusion language models based on continuous-time 
 
 ## Initialization
 
-Install the dependencies (JAX+TPUs) and log in to WandB to track your experiments if needed.
+### TPU / GPU
+
+Install the dependencies and log in to WandB to track your experiments if needed.
 
 ```bash
 pip install -r requirements.txt
 wandb login YOUR_WANDB_API_KEY
 ```
+
+### Apple Silicon (Metal)
+
+A separate requirements file is provided for running on Apple Metal GPUs. This pins JAX/jaxlib to versions compatible with `jax-metal`, and uses a standalone Muon optimizer implementation (since `optax.contrib.muon` requires optax ≥ 0.2.5 which needs jax ≥ 0.5, incompatible with `jax-metal`).
+
+```bash
+pip install -r requirements-metal.txt
+wandb login YOUR_WANDB_API_KEY
+```
+
+> **Note:** Muon is implemented in-tree as `_muon` in `src/utils/train_utils.py`. It applies Newton-Schulz orthogonalization for 2D+ weight matrices with an Adam fallback for 1D parameters (biases, norms). The Metal backend also uses Python-level branch selection instead of `jax.lax.cond` for the denoiser/decoder switch.
 
 ## Inference
 
@@ -217,6 +230,13 @@ Available training configs:
 - `configs/training_configs/train_xsum_ELF-B.yml` — XSum abstractive summarization
 
 Default ELF-B training uses Muon at blr=0.001 (base learning rate; effective lr = blr × batch_size / 256 = 0.002 at the default batch size of 512), global batch size 512, and runs 5 epochs on OWT (~95K steps) on TPU v5p-64 (~1.5 h per epoch).
+
+#### Apple Silicon Notes
+
+- **Muon optimizer:** `optax.contrib.muon` requires optax ≥ 0.2.5 → jax ≥ 0.5, which is incompatible with `jax-metal`. A standalone `_muon` implementation is provided in `src/utils/train_utils.py` and is used automatically when `optimizer: muon` is set.
+- **Single-device metrics:** The training loop handles scalar metrics directly without `flax.training.common_utils.get_metrics`, which assumes multi-device pmap output.
+- **No `jax.lax.cond`:** The Metal backend cannot serialize `lax.cond`; the code uses Python-level `if/else` for the denoiser/decoder branch selection.
+- **Reduced batch size:** Apple Silicon GPUs have less memory than TPUs. Use `--config_override global_batch_size=8` (or similar) to fit the model in GPU memory.
 
 #### Config System
 
