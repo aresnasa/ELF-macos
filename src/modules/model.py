@@ -102,7 +102,7 @@ class ELF(nn.Module):
                            (1, self.num_model_mode_tokens, self.hidden_size)),
                 (B, 1, 1),
             )
-            active_gate = jnp.array(False) if decoder_step_active is None else decoder_step_active
+            active_gate = jnp.zeros(()) if decoder_step_active is None else jnp.asarray(decoder_step_active, dtype=jnp.float32)
             mode_tokens = mode_tokens * active_gate.astype(mode_tokens.dtype)
             x = jnp.concatenate([mode_tokens, x], axis=1)
             model_mode_offset = self.num_model_mode_tokens
@@ -146,12 +146,21 @@ class ELF(nn.Module):
         unembed_kernel = self.param('unembed_kernel', DEFAULT_KERNEL_INIT, (bn, self.vocab_size))
         unembed_bias = self.param('unembed_bias', DEFAULT_BIAS_INIT, (self.vocab_size,))
         if decoder_step_active is not None:
-            decoder_logits = jax.lax.cond(
-                decoder_step_active,
-                lambda xi: jax.nn.gelu(xi @ proj_kernel + proj_bias) @ unembed_kernel + unembed_bias,
-                lambda xi: jnp.zeros((*xi.shape[:2], self.vocab_size), dtype=xi.dtype),
-                x,
-            )
+            # Metal backend cannot serialize lax.cond; use Python-level branch.
+            _is_metal = jax.default_backend().lower() == "metal"
+            if isinstance(decoder_step_active, bool) or _is_metal:
+                _active = bool(decoder_step_active) if not isinstance(decoder_step_active, bool) else decoder_step_active
+                if _active:
+                    decoder_logits = jax.nn.gelu(x @ proj_kernel + proj_bias) @ unembed_kernel + unembed_bias
+                else:
+                    decoder_logits = jnp.zeros((*x.shape[:2], self.vocab_size), dtype=x.dtype)
+            else:
+                decoder_logits = jax.lax.cond(
+                    decoder_step_active,
+                    lambda xi: jax.nn.gelu(xi @ proj_kernel + proj_bias) @ unembed_kernel + unembed_bias,
+                    lambda xi: jnp.zeros((*xi.shape[:2], self.vocab_size), dtype=xi.dtype),
+                    x,
+                )
 
         output = FinalLayer(self.hidden_size, patch_size, self.text_encoder_dim, name='final_layer')(x)
         return output, decoder_logits

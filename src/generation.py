@@ -24,7 +24,7 @@ from utils.encoder_utils import encode_text
 from utils.generation_utils import (
     mask_after_eos, shift_left,
     _setup_generation, _make_pmap_pair, _shard_timesteps, _shard_noise,
-    _build_run_name,
+    _build_run_name, _use_pmap,
 )
 
 
@@ -193,7 +193,8 @@ def test_generation_uncond(
             log_for_0(f"Saved {len(all_generated)} generated texts to {out_path}")
             upload_output_dir_to_hf(config.output_dir, config.hf_repo_id, reason="generation")
 
-        sync_global_devices("after_save")
+        if jax.process_count() > 1:
+            sync_global_devices("after_save")
         ppl_results = None
         if config.online_eval:
             log_for_0("\n" + "=" * 70)
@@ -222,7 +223,8 @@ def test_generation_uncond(
                 log_for_0(f"Mean Entropy: {ppl_results['mean_entropy']:.4f}")
             log_for_0("=" * 70 + "\n")
 
-        sync_global_devices("after_ppl")
+        if jax.process_count() > 1:
+            sync_global_devices("after_ppl")
 
         if jax.process_index() == 0:
             if ppl_results is not None:
@@ -289,13 +291,22 @@ def test_generation_cond(
         max_input_seq_length=config.max_input_length, distributed=False,
     )
 
-    p_encode = jax.pmap(
-        partial(
-            encode_text, encoder_apply_fn=encoder_apply_fn,
-            latent_mean=encode_latent_mean, latent_std=encode_latent_std,
-        ),
-        axis_name="batch",
+    encode_fn = partial(
+        encode_text, encoder_apply_fn=encoder_apply_fn,
+        latent_mean=encode_latent_mean, latent_std=encode_latent_std,
     )
+    if _use_pmap():
+        p_encode = jax.pmap(encode_fn, axis_name="batch")
+    else:
+        # Wrapper that accepts device-sharded input and squeezes the device dim
+        def p_encode(input_ids, attention_mask, encoder_params):
+            return jnp.expand_dims(
+                encode_fn(
+                    input_ids=input_ids[0], attention_mask=attention_mask[0],
+                    encoder_params=encoder_params,
+                ),
+                0,
+            )
 
     wandb_tables = {}
     cfg_list = sampling_config.cfgs

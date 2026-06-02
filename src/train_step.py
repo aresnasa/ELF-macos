@@ -32,7 +32,13 @@ def train_step(
     decoder_noise_scale = config.decoder_noise_scale
 
     new_dropout_rng, current_step_rng = jax.random.split(state.dropout_rng, 2)
-    current_step_rng = jax.random.fold_in(current_step_rng, jax.lax.axis_index(axis_name="batch"))
+    # On single-device backends (e.g. Metal), axis_index is unsupported;
+    # use process_index as a safe fallback (always 0 on single host).
+    try:
+        _axis_idx = jax.lax.axis_index(axis_name="batch")
+    except Exception:
+        _axis_idx = jnp.uint32(jax.process_index())
+    current_step_rng = jax.random.fold_in(current_step_rng, _axis_idx)
     (
         t_rng, noise_rng, self_cond_mask_rng, self_cond_cfg_rng,
         model_dropout_rng, decoder_step_rng, decoder_rng,
@@ -86,7 +92,13 @@ def train_step(
         x0 = jnp.where(drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0), x0)
 
     decoder_targets = batch["input_ids"]  # (B, S)
-    decoder_step_active = jax.random.bernoulli(decoder_step_rng, decoder_prob)
+    # Use Python-level branch selection on Metal to avoid jax.lax.cond
+    # serialization issues; JAX Metal does not support lax.cond.
+    _metal_backend = jax.default_backend().lower() == "metal"
+    if _metal_backend:
+        decoder_step_active = bool(jax.random.bernoulli(decoder_step_rng, decoder_prob))
+    else:
+        decoder_step_active = jax.random.bernoulli(decoder_step_rng, decoder_prob)
 
     # Decoder-branch input: logit-normal-noised latent (decoder_z) at t=1
     decoder_lambda_rng, decoder_noise_rng = jax.random.split(decoder_rng)
@@ -191,7 +203,7 @@ def train_step(
                 deterministic=False,
                 rngs={"dropout": model_dropout_rng},
                 self_cond_cfg_scale=self_cond_cfg_scale,
-                decoder_step_active=jnp.array(True),
+                decoder_step_active=True if _metal_backend else jnp.array(True),
             )
             log_probs = jax.nn.log_softmax(decoder_logits.astype(jnp.float32), axis=-1)
             ce = -jnp.take_along_axis(log_probs, decoder_targets[..., None], axis=-1).squeeze(-1)
@@ -211,7 +223,7 @@ def train_step(
                 deterministic=False,
                 rngs={"dropout": model_dropout_rng},
                 self_cond_cfg_scale=self_cond_cfg_scale,
-                decoder_step_active=jnp.array(False),
+                decoder_step_active=False if _metal_backend else jnp.array(False),
             )
             v_pred, _ = net_out_to_v_x(net_out, denoiser_z, denoiser_t, t_eps)
             v_final_target = get_v_target(
@@ -221,18 +233,28 @@ def train_step(
             l2_loss = reduce_token_loss(jnp.mean(per_dim_loss, axis=-1), loss_mask)
             return l2_loss, jnp.zeros(()), l2_loss
 
-        loss, ce_loss, l2_loss = jax.lax.cond(
-            decoder_step_active, _decoder_branch, _denoiser_branch, None,
-        )
+        # Metal backend cannot serialize lax.cond; use Python-level branch selection.
+        if _metal_backend:
+            if decoder_step_active:
+                loss, ce_loss, l2_loss = _decoder_branch(None)
+            else:
+                loss, ce_loss, l2_loss = _denoiser_branch(None)
+        else:
+            loss, ce_loss, l2_loss = jax.lax.cond(
+                decoder_step_active, _decoder_branch, _denoiser_branch, None,
+            )
         return loss, (l2_loss, ce_loss)
 
     grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
     (loss, (l2_loss_val, ce_loss_val)), grads = grad_fn(state.params)
 
-    grads = jax.lax.pmean(grads, axis_name="batch")
-    loss = jax.lax.pmean(loss, axis_name="batch")
-    l2_loss_val = jax.lax.pmean(l2_loss_val, axis_name="batch")
-    ce_loss_val = jax.lax.pmean(ce_loss_val, axis_name="batch")
+    # pmean is a no-op on single-device backends; only meaningful under pmap
+    # with multiple devices. Guard so Metal/other single-device runs don't crash.
+    if jax.device_count() > 1:
+        grads = jax.lax.pmean(grads, axis_name="batch")
+        loss = jax.lax.pmean(loss, axis_name="batch")
+        l2_loss_val = jax.lax.pmean(l2_loss_val, axis_name="batch")
+        ce_loss_val = jax.lax.pmean(ce_loss_val, axis_name="batch")
 
     new_state = state.apply_gradients(grads=grads, dropout_rng=new_dropout_rng)
 
@@ -243,11 +265,20 @@ def train_step(
         return jax.tree_util.tree_map(lambda e, p: e * decay + p * (1 - decay), ema_params, params)
 
     is_optimizer_step = (new_state.step % config.grad_accum_steps) == 0
-    new_ema_params1 = jax.lax.cond(
-        is_optimizer_step,
-        lambda: ema_update(state.ema_params1, new_state.params, config.ema_decay1),
-        lambda: state.ema_params1,
-    )
+    if _metal_backend:
+        # Metal cannot serialize lax.cond; use Python-level branch.
+        is_optimizer_step_val = bool(is_optimizer_step)
+        new_ema_params1 = (
+            ema_update(state.ema_params1, new_state.params, config.ema_decay1)
+            if is_optimizer_step_val
+            else state.ema_params1
+        )
+    else:
+        new_ema_params1 = jax.lax.cond(
+            is_optimizer_step,
+            lambda: ema_update(state.ema_params1, new_state.params, config.ema_decay1),
+            lambda: state.ema_params1,
+        )
     new_state = new_state.replace(ema_params1=new_ema_params1, dropout_rng=new_dropout_rng)
 
     # Rescale per-branch losses by their sampling probability so they reflect the

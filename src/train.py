@@ -88,6 +88,13 @@ def run_training(config):
     log_for_0(f"Number of epochs: {config.epochs}")
     log_for_0(f"JAX devices: {jax.device_count()}")
     log_for_0(f"JAX backend: {jax.default_backend()}")
+
+    # Determine whether to use pmap or single-device mode.
+    # Metal and other single-device backends don't support pmap operations
+    # like axis_index (replica_id) or buffer donation.
+    use_pmap = jax.device_count() > 1 and jax.default_backend().lower() not in ("metal",)
+    if not use_pmap:
+        log_for_0("Single-device mode: pmap disabled (Metal/single-GPU compatibility)")
     log_for_0("=" * 60)
 
     # Initialize wandb
@@ -121,7 +128,9 @@ def run_training(config):
 
     encoder_params = load_encoder_checkpoint(config.encoder_checkpoint)
     log_for_0("Encoder weights loaded.")
-    encoder_params = jax_utils.replicate(encoder_params)
+    # Replicate encoder params only in multi-device (pmap) mode
+    if use_pmap:
+        encoder_params = jax_utils.replicate(encoder_params)
     log_for_0(f"Encoder d_model: {encoder_config.d_model}")
 
     # ============================================
@@ -248,11 +257,16 @@ def run_training(config):
             log_for_0(f"Error loading checkpoint: {e}")
             log_for_0("Continuing training from scratch")
 
-    state = jax_utils.replicate(state)
-    p_train_step = jax.pmap(
-        partial(train_step, encoder_apply_fn=encoder_model.apply, config=config),
-        axis_name="batch", donate_argnums=(0,),
-    )
+    if use_pmap:
+        state = jax_utils.replicate(state)
+        p_train_step = jax.pmap(
+            partial(train_step, encoder_apply_fn=encoder_model.apply, config=config),
+            axis_name="batch", donate_argnums=(0,),
+        )
+    else:
+        _train_step_fn = partial(train_step, encoder_apply_fn=encoder_model.apply, config=config)
+        def p_train_step(state, encoder_params, batch):
+            return _train_step_fn(state, encoder_params, batch=batch)
 
     os.makedirs(config.output_dir, exist_ok=True)
 
@@ -340,7 +354,8 @@ def run_training(config):
             rng, batch_rng = jax.random.split(rng, 2)
             batch = prepare_batch(batch, config, rng=batch_rng)
             batch = {k: v for k, v in batch.items() if isinstance(v, (np.ndarray, jnp.ndarray))}
-            batch = shard(batch)
+            if use_pmap:
+                batch = shard(batch)
             state, metrics = p_train_step(state, encoder_params, batch=batch)
 
             # Sync only on first step to measure XLA compilation time;
@@ -355,7 +370,7 @@ def run_training(config):
 
             if global_step % config.log_freq == 0:
                 jax.tree_util.tree_map(lambda x: x.block_until_ready(), state.params)
-                gathered = get_metrics(train_metrics)
+                gathered = {k: jnp.stack([m[k] for m in train_metrics]) for k in train_metrics[0]}
                 avg_loss = float(jnp.mean(gathered["loss"]))
                 avg_l2_loss = float(jnp.mean(gathered["l2_loss"]))
                 avg_ce_loss = float(jnp.mean(gathered["ce_loss"]))
@@ -403,7 +418,10 @@ def run_training(config):
         epoch_pbar.close()
         current_epoch = epoch + 1
 
-        state = jax_utils.replicate(jax_utils.unreplicate(state).replace(epoch=current_epoch))
+        if use_pmap:
+            state = jax_utils.replicate(jax_utils.unreplicate(state).replace(epoch=current_epoch))
+        else:
+            state = state.replace(epoch=current_epoch)
 
         if config.save_freq >= 1 and current_epoch % config.save_freq == 0:
             save_checkpoint(state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id)

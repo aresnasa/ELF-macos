@@ -1,0 +1,38 @@
+# ELF debugging environment - Apple Silicon Metal backend
+# jax-metal 0.1.1 requires jaxlib>=0.4.34, jax==jaxlib version
+
+# Core JAX stack (pinned for jax-metal compat)
+jax==0.4.38
+jaxlib==0.4.38
+jax-metal==0.1.1
+
+# JAX ecosystem (versions compatible with jax 0.4.38)
+flax==0.10.2
+orbax-checkpoint==0.5.23
+optax==0.2.4
+
+# Data & tokenization
+datasets>=2.19.0
+huggingface-hub>=0.23.0
+transformers>=4.41.2,<4.45.0
+
+# Metrics
+sacrebleu>=2.4.0
+rouge-score>=0.1.2
+
+# Data loading (torch only for DataLoader)
+torch==2.3.0
+
+# Utilities
+absl-py>=1.4.0
+numpy>=1.26.4,<2.0.0
+ml-dtypes>=0.4.0
+scipy>=1.12.0
+PyYAML>=6.0.1
+matplotlib>=3.8.0
+requests>=2.31.0
+tqdm>=4.66.0
+pillow>=9.5.0
+einops>=0.7.0
+wandb>=0.17.0
+gcsfs>=2024.1.0

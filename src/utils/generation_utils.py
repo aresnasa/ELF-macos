@@ -143,6 +143,7 @@ def _generate_samples_single_batch(
 
 def _dlm_decode_batch(z, model_params, model_apply_fn, t_final_val, config, self_cond_cfg_scale):
     """Decode z→tokens with the DLM decoder head."""
+    _is_metal = jax.default_backend().lower() == "metal"
     batch_size = z.shape[0]
     t_final = jnp.full((batch_size,), t_final_val, dtype=z.dtype)
     self_cond_cfg_scale_batch = (
@@ -154,7 +155,7 @@ def _dlm_decode_batch(z, model_params, model_apply_fn, t_final_val, config, self
         {"params": model_params}, z_input, t_final,
         deterministic=True,
         self_cond_cfg_scale=self_cond_cfg_scale_batch,
-        decoder_step_active=jnp.array(True),
+        decoder_step_active=True if _is_metal else jnp.array(True),
     )
     return jnp.argmax(decoder_logits, axis=-1)
 
@@ -162,22 +163,47 @@ def _dlm_decode_batch(z, model_params, model_apply_fn, t_final_val, config, self
 # ============================================
 # Shared generation scaffolding
 # ============================================
+def _use_pmap():
+    """Whether to use pmap: multi-device and not Metal."""
+    return jax.device_count() > 1 and jax.default_backend().lower() not in ("metal",)
+
+
 def _make_pmap_pair(model_apply_fn, config, sampling_config, cfg_scale, self_cond_cfg_scale):
-    """Build pmapped (generate, decode) pair for a (cfg, sccfg) combo."""
-    p_generate = jax.pmap(
-        partial(
-            _generate_samples_single_batch,
-            model_apply_fn=model_apply_fn, config=config, sampling_config=sampling_config,
-            cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
-        ),
-        axis_name="batch",
+    """Build (generate, decode) pair for a (cfg, sccfg) combo. Uses pmap only on multi-device."""
+    generate_fn = partial(
+        _generate_samples_single_batch,
+        model_apply_fn=model_apply_fn, config=config, sampling_config=sampling_config,
+        cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
     )
-    p_decode_ids = jax.pmap(
-        partial(
-            _dlm_decode_batch, model_apply_fn=model_apply_fn, config=config,
-            self_cond_cfg_scale=self_cond_cfg_scale,
-        )
+    decode_fn = partial(
+        _dlm_decode_batch, model_apply_fn=model_apply_fn, config=config,
+        self_cond_cfg_scale=self_cond_cfg_scale,
     )
+    if _use_pmap():
+        p_generate = jax.pmap(generate_fn, axis_name="batch")
+        p_decode_ids = jax.pmap(decode_fn)
+    else:
+        # Wrappers that accept the same (device-sharded) interface as pmap but
+        # run on a single device, squeezing/unsqueezing the leading device dim.
+        def p_generate(model_params, rng, z, t_steps, cond_seq=None, cond_seq_mask=None):
+            # rng: [num_devices, 2] → single key; z/t_steps: [num_devices, ...] → [...]
+            return jnp.expand_dims(
+                generate_fn(
+                    model_params=model_params, rng=rng[0],
+                    z=z[0], t_steps=t_steps[0],
+                    cond_seq=cond_seq[0] if cond_seq is not None else None,
+                    cond_seq_mask=cond_seq_mask[0] if cond_seq_mask is not None else None,
+                ),
+                0,
+            )
+
+        def p_decode_ids(z, model_params, t_final_val):
+            # z: [num_devices, ...] → [...]; t_final_val: [num_devices] → scalar
+            return jnp.expand_dims(
+                decode_fn(z=z[0], model_params=model_params, t_final_val=t_final_val[0]),
+                0,
+            )
+
     return p_generate, p_decode_ids
 
 
@@ -216,13 +242,20 @@ def _setup_generation(state, config, batch_size, header):
     num_local_devices = jax.local_device_count()
     log_for_0(f"Using {num_local_devices} local devices for generation")
 
-    state_unreplicated = jax_utils.unreplicate(state)
+    use_pmap = _use_pmap()
+    if use_pmap:
+        state_unreplicated = jax_utils.unreplicate(state)
+    else:
+        state_unreplicated = state
     model_apply_fn = state_unreplicated.apply_fn
 
     encoder_config, _, _ = get_encoder(config.encoder_model_name, None)
     d_model = encoder_config.d_model
 
-    model_params_replicated = jax_utils.replicate(state_unreplicated.ema_params1)
+    if use_pmap:
+        model_params_replicated = jax_utils.replicate(state_unreplicated.ema_params1)
+    else:
+        model_params_replicated = state_unreplicated.ema_params1
 
     per_device_batch = max(1, batch_size // num_local_devices)
     effective_batch_size = per_device_batch * num_local_devices

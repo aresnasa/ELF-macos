@@ -154,11 +154,11 @@ class Metrics:
             from transformers import FlaxAutoModelForCausalLM
             log_for_0(f"Loading JAX/Flax model: {self.gen_ppl_eval_model_name_or_path}")
             eval_model = FlaxAutoModelForCausalLM.from_pretrained(self.gen_ppl_eval_model_name_or_path)
+            _use_pmap = jax.device_count() > 1 and jax.default_backend().lower() not in ("metal",)
             log_for_0(f"Replicating model parameters across {n_devices} devices...")
-            params = replicate(eval_model.params)
+            params = replicate(eval_model.params) if _use_pmap else eval_model.params
 
-            @jax.pmap
-            def compute_batch_nlls(params, input_ids, attention_mask, eos_token_id):
+            def _compute_batch_nlls(params, input_ids, attention_mask, eos_token_id):
                 logits = eval_model(input_ids, attention_mask=attention_mask, params=params).logits
                 targets = input_ids[:, 1:]
                 logits_pred = logits[:, :-1, :]
@@ -172,6 +172,16 @@ class Metrics:
                 token_mask = input_ids != eos_token_id
                 valid_tokens = first_eos[:, 1:] + token_mask[:, 1:]
                 return nlls, valid_tokens
+
+            if _use_pmap:
+                compute_batch_nlls = jax.pmap(_compute_batch_nlls)
+            else:
+                # Single-device wrapper: accept device-sharded input, squeeze/unsqueeze device dim
+                def compute_batch_nlls(params, input_ids, attention_mask, eos_token_id):
+                    nlls, valid = _compute_batch_nlls(
+                        params, input_ids[0], attention_mask[0], eos_token_id[0] if eos_token_id.ndim > 0 else eos_token_id,
+                    )
+                    return jnp.expand_dims(nlls, 0), jnp.expand_dims(valid, 0)
 
             self._ppl_params = params
             self._ppl_compute_batch_nlls = compute_batch_nlls

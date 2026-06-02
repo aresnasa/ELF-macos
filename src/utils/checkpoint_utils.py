@@ -58,7 +58,12 @@ def _split_hf_path(path: str, min_parts: int) -> Optional[Tuple[str, str]]:
 
 def save_checkpoint(state: Any, output_dir: str, step: int, hf_repo_id: str = None):
     """Save model checkpoint locally, optionally mirroring the output dir to HF."""
-    state = jax.device_get(jax.tree_util.tree_map(lambda x: x[0], state))
+    # If state is replicated (pmap), select the first replica; otherwise use as-is.
+    _is_replicated = lambda x: hasattr(x, 'shape') and len(x.shape) > 0 and x.shape[0] == jax.device_count()
+    try:
+        state = jax.device_get(jax.tree_util.tree_map(lambda x: x[0] if _is_replicated(x) else x, state))
+    except (IndexError, TypeError):
+        state = jax.device_get(state)
     state_dict = {
         "params": state.params,
         "ema_params1": state.ema_params1,

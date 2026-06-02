@@ -136,8 +136,10 @@ def main():
     log_for_0("encoder weights loaded.")
 
     # Multi-device eval passes encoder params directly into pmap, so replicate them
-    # across local accelerator devices.
-    encoder_params = jax_utils.replicate(encoder_params)
+    # across local accelerator devices. Skip on single-device / Metal.
+    _use_pmap = jax.device_count() > 1 and jax.default_backend().lower() not in ("metal",)
+    if _use_pmap:
+        encoder_params = jax_utils.replicate(encoder_params)
     log_for_0(f"Encoder d_model: {encoder_config.d_model}")
 
     # ============================================
@@ -204,7 +206,7 @@ def main():
 
     log_for_0(f"Loading checkpoint from: {args.checkpoint_path}")
     state, _ = load_checkpoint(args.checkpoint_path, state)
-    state_replicated = jax_utils.replicate(state)
+    state_replicated = jax_utils.replicate(state) if _use_pmap else state
 
     for seed_idx, seed_val in enumerate(seed_list):
         if len(seed_list) > 1:
