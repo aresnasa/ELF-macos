@@ -21,7 +21,7 @@ sacrebleu>=2.4.0
 rouge-score>=0.1.2
 
 # Data loading (torch only for DataLoader)
-torch==2.3.0
+torch==2.12.0
 
 # Utilities
 absl-py>=1.4.0
