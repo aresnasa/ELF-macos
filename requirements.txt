@@ -1,5 +1,5 @@
 --find-links https://storage.googleapis.com/jax-releases/libtpu_releases.html
-setuptools==69.5.1
+setuptools==83.0.0
 jax[tpu]==0.4.38
 jaxlib==0.4.38
 flax==0.10.2
